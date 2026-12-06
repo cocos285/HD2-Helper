@@ -1198,6 +1198,9 @@
             <div class="box-settings">
                 <h4>프로그램 설정</h4>
                 <div class="settings-list">
+                    <label style="padding:6px;font-size:11px" title="채팅 중 한/영 키를 한 번 누를 때마다 입력 언어를 전환합니다.">
+                        <input id="force-chat-language-switch" type="checkbox" onchange="saveChatLanguageSwitch()"> 채팅 한/영 강제 전환
+                    </label>
                     <div style="padding:6px;font-size:11px;border:1px solid #666">
                         <label><input id="auto-loadout-enabled" type="checkbox" onchange="saveAutoLoadout()"> 저장 파일 자동 연결</label>
                         <button type="button" onclick="postAppMessage({type:'CHOOSE_SAVE_FILE'})">저장 파일 선택</button>
@@ -1205,6 +1208,7 @@
                         <div id="auto-loadout-status" style="color:#ffe65a;white-space:normal"></div>
                         <div id="auto-loadout-names" style="white-space:pre-line"></div>
                         <button type="button" onclick="openUserCodes()">사용자 등록 관리</button>
+                        <div style="color:#aaa;font-size:11px">1~4번: 파일 자동 연결 · 5~10번: 선택한 수동 프리셋</div>
                     </div>
                     <div class="setting-row" onclick="cycleInputDelaySetting()" oncontextmenu="adjustInputDelaySetting(event, -5)">
                         <span class="setting-label">입력 딜레이</span>
@@ -1556,6 +1560,9 @@
         function saveAutoLoadout() {
             postAppMessage({type:'SET_AUTO_LOADOUT', enabled:document.getElementById('auto-loadout-enabled').checked});
         }
+        function saveChatLanguageSwitch() {
+            postAppMessage({type:'SET_CHAT_LANGUAGE_SWITCH', enabled:document.getElementById('force-chat-language-switch').checked});
+        }
         let codeSettings = {}, editingUserCode = null, codeRequestPending = false;
         function codeResult(data) {
             codeRequestPending = false;
@@ -1617,6 +1624,7 @@
         }
         function renderSettings(data) {
             codeSettings = data;
+            document.getElementById('force-chat-language-switch').checked = data.forceChatLanguageSwitch === true;
             if (document.getElementById('user-code-dialog').open && !document.getElementById('user-code-manager').hidden) renderUserCodeList();
             document.getElementById('auto-loadout-enabled').checked = data.autoLoadoutEnabled === true;
             document.getElementById('save-file-path').textContent = data.saveFilePath || 'Steam 저장 파일 자동 검색';
@@ -3135,9 +3143,10 @@
             .then(res => res.json())
             .then(data => {
                 dbData = data;
+                // The interface is usable now; image warmup may continue in the background.
+                notifyImageCacheReady();
                 warmupImageCache(data)
-                    .catch(() => { })
-                    .finally(notifyImageCacheReady);
+                    .catch(() => { });
             })
             .catch(() => {
                 notifyImageCacheReady();

@@ -787,6 +787,29 @@
           "left",
           "up"
         ]
+      },
+      {
+        "Name": "에이펙스",
+        "Desc": "AMW-20 Apex",
+        "Sequence": [
+          "down",
+          "left",
+          "left",
+          "up",
+          "down",
+          "left"
+        ]
+      },
+      {
+        "Name": "노바",
+        "Desc": "LAS-44 Nova",
+        "Sequence": [
+          "down",
+          "left",
+          "right",
+          "down",
+          "down"
+        ]
       }
     ],
     "방어": [

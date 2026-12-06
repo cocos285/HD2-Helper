@@ -61,10 +61,7 @@ public partial class MainForm
     {
         get
         {
-            if (!_autoLoadoutEnabled) return _currentSlots;
-            var slots = new string?[10];
-            Array.Copy(_detectedLoadout, slots, 4);
-            return slots;
+            return HotkeyPolicy.MergeSlots(_autoLoadoutEnabled, _currentSlots, _detectedLoadout);
         }
     }
 

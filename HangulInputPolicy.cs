@@ -7,3 +7,16 @@ internal static class HangulInputPolicy
     internal static bool PreservesComposition(uint key) =>
         key is >= 0x10 and <= 0x12 or >= 0xA0 and <= 0xA5 or 0x09;
 }
+
+internal sealed class ChatLanguageSwitch
+{
+    private bool held;
+
+    internal bool ShouldToggle(bool isDown, bool enabled, bool chatting, bool gameActive, bool injected)
+    {
+        if (injected) return false;
+        bool firstPress = isDown && !held;
+        held = isDown;
+        return firstPress && enabled && chatting && gameActive;
+    }
+}

@@ -24,6 +24,8 @@ namespace HD2_Helper
             {
                 if (!createdNew)
                 {
+                    // A rejected launch must not keep the shared mutex alive while its dialog is open.
+                    mutex.Dispose();
                     MessageBox.Show("이미 프로그램이 실행 중입니다.", "알림", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -37,7 +39,7 @@ namespace HD2_Helper
 
                 ApplicationConfiguration.Initialize();
                 MainForm mainForm = new MainForm();
-                Application.Run();
+                Application.Run(mainForm);
             }
         }
     }
@@ -50,6 +52,13 @@ namespace HD2_Helper
         private static readonly string PresetsPath = Path.Combine(AppDataPath, "presets.json");
 
         private WebView2? _webView;
+        private readonly Label _startupStatus = new()
+        {
+            Dock = DockStyle.Top, Height = 48, ForeColor = Color.White,
+            BackColor = Color.FromArgb(0x22, 0x22, 0x22),
+            Text = "프로그램을 시작하고 있습니다…", Padding = new Padding(10)
+        };
+        private bool _startupFailed;
         private OverlayForm? _overlayForm;
         private CancellationTokenSource? _padLoopCts;
         private InputHookManager? _inputHook;
@@ -91,6 +100,7 @@ namespace HD2_Helper
         private static bool _stratagemCompactLayout;
 
         private static bool _isChat;
+        private static bool _forceChatLanguageSwitch;
         private static bool _isPad;
         private static bool _isWaitingForKey;
         private static string? _waitingKeyTarget;
@@ -155,8 +165,11 @@ namespace HD2_Helper
             _webView.Dock = DockStyle.Fill;
             _webView.DefaultBackgroundColor = Color.FromArgb(0x22, 0x22, 0x22);
             Controls.Add(_webView);
+            Controls.Add(_startupStatus);
+            _startupStatus.BringToFront();
 
-            Initialization();
+            // The main window belongs to the message loop; image preloading never controls its lifetime.
+            Load += (_, _) => Initialization();
         }
 
         protected override void WndProc(ref Message m)
@@ -226,6 +239,9 @@ namespace HD2_Helper
 
         private async void Initialization()
         {
+            try
+            {
+            _startupStatus.Text = "장비 데이터와 설정을 읽고 있습니다…";
             // 데이터 불러오기
             LoadDatabase();
             LoadUserSetting();
@@ -245,7 +261,9 @@ namespace HD2_Helper
             };
 
             // 패드
+            _startupStatus.Text = "게임패드를 초기화하고 있습니다…";
             await GamepadReader.InitializeAsync();
+            if (IsDisposed) return;
             StartPadLoop();
 
             // OCR
@@ -254,6 +272,20 @@ namespace HD2_Helper
             // 웹뷰
             InitializeWebView();
             StartLoadoutMonitor();
+            }
+            catch (Exception ex)
+            {
+                ShowStartupError(ex.Message);
+            }
+        }
+
+        private void ShowStartupError(string detail)
+        {
+            if (IsDisposed) return;
+            _startupStatus.Text = "시작 중 오류가 발생했습니다. " + detail;
+            _startupStatus.Visible = true;
+            _startupStatus.BringToFront();
+            _startupFailed = true;
         }
        
         private void LoadDatabase(string path = "database.json")
@@ -472,6 +504,7 @@ namespace HD2_Helper
         {
             try
             {
+                _startupStatus.Text = "프로그램 화면을 초기화하고 있습니다…";
                 string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string userDataFolder = Path.Combine(localAppData, "HD2_Helper_Cache");
                 string exeFolder = AppDomain.CurrentDomain.BaseDirectory;
@@ -485,6 +518,7 @@ namespace HD2_Helper
                 await WithTimeout(
                     _webView!.EnsureCoreWebView2Async(env),
                     TimeSpan.FromSeconds(10));
+                if (IsDisposed) return;
 
                 var settings = _webView.CoreWebView2.Settings;
                 settings.AreDefaultContextMenusEnabled = false;
@@ -495,6 +529,12 @@ namespace HD2_Helper
 
                 _webView.CoreWebView2.SetVirtualHostNameToFolderMapping("hd2.local", exeFolder, CoreWebView2HostResourceAccessKind.Allow);
                 _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+                _webView.NavigationCompleted += (_, e) =>
+                {
+                    if (e.IsSuccess && !_startupFailed) _startupStatus.Visible = false;
+                    else if (!e.IsSuccess) ShowStartupError("화면 로딩 실패: " + e.WebErrorStatus);
+                };
+                _webView.CoreWebView2.ProcessFailed += (_, e) => ShowStartupError("화면 프로세스 종료: " + e.ProcessFailedKind);
 
                 var assembly = System.Reflection.Assembly.GetEntryAssembly()!;
                 using var stream = assembly.GetManifestResourceStream(Array.Find(assembly.GetManifestResourceNames(), n => n.EndsWith("index.html"))!)!;
@@ -502,23 +542,9 @@ namespace HD2_Helper
 
                 _webView.CoreWebView2.NavigateToString(htmlContent);
             }
-            catch
+            catch (Exception ex)
             {
-                MessageBox.Show(
-                    "WebView2 런타임이 없거나 초기화에 실패했습니다.\n\n" +
-                    "확인을 누르면 WebView2 런타임 설치 파일을 다운로드합니다.\n" +
-                    "다운로드한 설치 파일은 관리자 권한으로 실행해 주세요.",
-                    "오류",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "https://go.microsoft.com/fwlink/p/?LinkId=2124703",
-                    UseShellExecute = true
-                });
-
-                this.OnFormClosed(null!);
+                ShowStartupError(ex.Message);
             }
         }
 
@@ -571,13 +597,18 @@ namespace HD2_Helper
                 }
                 else if (type == "IMAGE_CACHE_READY")
                 {
-                    this.Show();
-                    this.Activate();
+                    if (!_startupFailed) _startupStatus.Visible = false;
                 }
                 else if (type == "SET_AUTO_LOADOUT")
                 {
                     _autoLoadoutEnabled = doc.RootElement.GetProperty("enabled").GetBoolean();
                     ResetFileLoadout();
+                    SaveSetting();
+                    SendSettingsToWeb();
+                }
+                else if (type == "SET_CHAT_LANGUAGE_SWITCH")
+                {
+                    _forceChatLanguageSwitch = doc.RootElement.GetProperty("enabled").GetBoolean();
                     SaveSetting();
                     SendSettingsToWeb();
                 }
@@ -778,6 +809,7 @@ namespace HD2_Helper
                     if (int.TryParse(value, out int delay)) _inputDelay = Math.Clamp(delay, 30, 100);
                 }
                 else if (key.Equals("autoLoadoutEnabled", StringComparison.OrdinalIgnoreCase)) _autoLoadoutEnabled = vk != 0;
+                else if (key.Equals("forceChatLanguageSwitch", StringComparison.OrdinalIgnoreCase)) _forceChatLanguageSwitch = vk != 0;
                 else if (key.Equals("stratagemCompactLayout", StringComparison.OrdinalIgnoreCase))
                 {
                     _stratagemCompactLayout = vk != 0;
@@ -812,6 +844,7 @@ namespace HD2_Helper
             var lines = new List<string>
             {
                 $"autoLoadoutEnabled={(_autoLoadoutEnabled ? 1 : 0)}",
+                $"forceChatLanguageSwitch={(_forceChatLanguageSwitch ? 1 : 0)}",
                 $"saveFilePath={_saveFilePath}",
                 $"inputDelay={Math.Clamp(_inputDelay, 30, 100)}",
                 $"stratagemCompactLayout={(_stratagemCompactLayout ? 1 : 0)}",
@@ -916,6 +949,7 @@ namespace HD2_Helper
             {
                 type = "SETTINGS_LOADED",
                 autoLoadoutEnabled = _autoLoadoutEnabled,
+                forceChatLanguageSwitch = _forceChatLanguageSwitch,
                 saveFilePath = _saveFilePath,
                 registeredCodeCount = _saveCodes?.Count ?? 67,
                 autoLoadoutStatus = _loadoutStatus,
@@ -1288,22 +1322,7 @@ namespace HD2_Helper
                                 .OrderByDescending(x => x.Similarity)
                                 .FirstOrDefault();
 
-                            /*
-                            string folderPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "debug");
-                            Directory.CreateDirectory(folderPath);
-                            string debugPath = Path.Combine(folderPath, $"debug_{DateTime.Now:HHmmss}.png");
-                            finalBmp.Save(debugPath, ImageFormat.Png);
 
-                            string debugInfo = $"[OCR 인식 결과]: {rawText}\n" + $"[정제된 결과]: {cleanOCR}\n";
-                            if (matchResult.Similarity != 1.0)
-                            {
-                                debugInfo += $"[가장 유사한 아이템]: {matchResult.Item.Name}\n" +
-                                             $"[유사도]: {matchResult.Similarity:P1} (기준: 60%)\n" +
-                                             $"[결과]: {(matchResult.Similarity > 0.6 ? "매칭 성공" : "매칭 실패 (유사도 낮음)")}";
-                            }
-                            else debugInfo = "유사도 완벽 일치";
-                            Debug.WriteLine(debugInfo);
-                            */
 
                             if (matchResult != null && matchResult.Similarity > 0.6)
                             {
@@ -2778,6 +2797,29 @@ namespace HD2_Helper
             private string lastInjected = "";
             private bool isHangulMode = true;
             private bool isProcessing = false;
+            private readonly ChatLanguageSwitch chatLanguageSwitch = new();
+
+            [DllImport("imm32.dll")]
+            private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr window);
+
+            [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+            private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr command,
+                IntPtr value, uint flags, uint timeout, out UIntPtr result);
+
+            private static void CloseNativeChatIme()
+            {
+                if (!IsGameActive() || !_isChat) return;
+                IntPtr ime = ImmGetDefaultIMEWnd(GetForegroundWindow());
+                if (ime == IntPtr.Zero) return;
+                const uint WM_IME_CONTROL = 0x0283, IMC_GETOPENSTATUS = 5, IMC_SETOPENSTATUS = 6;
+                const uint SMTO_ABORTIFHUNG = 2;
+                // Helper composes Korean as Unicode. Keep the game's native IME closed in both
+                // modes so English passes through and Korean is not composed a second time.
+                if (SendMessageTimeout(ime, WM_IME_CONTROL, (UIntPtr)IMC_GETOPENSTATUS, IntPtr.Zero,
+                    SMTO_ABORTIFHUNG, 20, out var open) == IntPtr.Zero || open != UIntPtr.Zero)
+                    SendMessageTimeout(ime, WM_IME_CONTROL, (UIntPtr)IMC_SETOPENSTATUS, IntPtr.Zero,
+                        SMTO_ABORTIFHUNG, 20, out _);
+            }
 
             public InputHookManager()
             {
@@ -2794,11 +2836,39 @@ namespace HD2_Helper
                     uint vkCode = (uint)Marshal.ReadInt32(lParam);
                     bool isDown = (wParam == (IntPtr)0x0100 || wParam == (IntPtr)0x0104);
 
+                    if (vkCode == (uint)Keys.HangulMode)
+                    {
+                        bool active = IsGameActive();
+                        bool injected = (Marshal.ReadInt32(lParam, 8) & 0x10) != 0;
+                        bool toggle = chatLanguageSwitch.ShouldToggle(isDown, _forceChatLanguageSwitch, _isChat, active, injected);
+                        if (_forceChatLanguageSwitch && _isChat && active && !injected)
+                        {
+                            if (toggle)
+                            {
+                                isProcessing = true;
+                                try
+                                {
+                                    _isPad = false;
+                                    if (engine.IsComposing())
+                                    {
+                                        engine.Flush();
+                                        ExecuteInjectDiff(lastInjected, engine.GetCurrentText());
+                                    }
+                                    ResetHangulState();
+                                    CloseNativeChatIme();
+                                    isHangulMode = !isHangulMode;
+                                }
+                                finally { isProcessing = false; }
+                            }
+                            return (IntPtr)1;
+                        }
+                    }
+
                     if (IsGameActive() && !_isPad)
                     {
                         if (isDown)
                         {
-                            if (vkCode == (uint)Keys.HangulMode)
+                            if (vkCode == (uint)Keys.HangulMode && _isChat)
                             {
                                 if (_isChat) isHangulMode = !isHangulMode;
 
@@ -2859,6 +2929,8 @@ namespace HD2_Helper
                         }
                     }
 
+                    vkCode = HotkeyPolicy.NormalizeKeypad(vkCode,
+                        (uint)Marshal.ReadInt32(lParam, 4), (uint)Marshal.ReadInt32(lParam, 8));
                     if (HasStateChanged(vkCode, isDown))
                     {
                         OnInputEvent?.Invoke(this, new InputEventArgs(vkCode, isDown));
@@ -3161,24 +3233,6 @@ namespace HD2_Helper
                 }
 
                 return false;
-            }
-        }
-
-        public static class Logger
-        {
-            private static readonly string logFile =
-                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.txt");
-
-            private static readonly object locker = new();
-
-            public static void Log(string msg)
-            {
-                string line = $"[{DateTime.Now:HH:mm:ss.fff}] {msg}";
-
-                lock (locker)
-                {
-                    File.AppendAllText(logFile, line + Environment.NewLine);
-                }
             }
         }
 
